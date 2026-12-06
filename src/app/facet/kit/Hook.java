@@ -499,7 +499,8 @@ public class Hook implements IXposedHookLoadPackage {
                     if (slice == null) return;
                     Object list = XposedHelpers.callMethod(slice, "getList");
                     if (!(list instanceof java.util.List)) return;
-                    for (Object info : (java.util.List<?>) list) renameLauncherInfo(info);
+                    int reqUser = userIdFromArgs(param.args);
+                    for (Object info : (java.util.List<?>) list) renameLauncherInfo(info, reqUser);
                 } catch (Throwable t) {
                     XposedBridge.log(TAG + "getLauncherActivities rename failed: " + t);
                 }
@@ -509,14 +510,33 @@ public class Hook implements IXposedHookLoadPackage {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 try {
-                    renameLauncherInfo(param.getResult());
+                    renameLauncherInfo(param.getResult(), userIdFromArgs(param.args));
                 } catch (Throwable t) {
                     XposedBridge.log(TAG + "resolveLauncherActivityInternal rename failed: " + t);
                 }
             }
         });
-        // 桌面的 Flutter 层另外走 PackageManager.getApplicationLabel → IPackageManager.getApplicationInfo，
-        // 只对桌面发来的调用改名，别的应用拿到的 ApplicationInfo 不变
+        safeHookAll(impl, "getApplicationInfo", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Object r = param.getResult();
+                    if (!(r instanceof ApplicationInfo)) return;
+                    ApplicationInfo ai = (ApplicationInfo) r;
+                    int u = resolveUser(ai, userIdFromArgs(param.args));
+                    String n = nameFor(key(ai.packageName, u));
+                    if (n == null) return;
+                    ApplicationInfo copy = new ApplicationInfo(ai);
+                    copy.nonLocalizedLabel = n;
+                    copy.labelRes = 0;
+                    param.setResult(copy);
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "LauncherApps.getApplicationInfo rename failed: " + t);
+                }
+            }
+        });
+        // 桌面的 Flutter 层另外走 PackageManager.getApplicationLabel → IPackageManager.getApplicationInfo /
+        // getActivityInfo / queryIntentActivities，只对桌面发来的调用改名，别的应用拿到的不变
         Class<?> pmBase = XposedHelpers.findClassIfExists("com.android.server.pm.IPackageManagerBase", cl);
         safeHookAll(pmBase, "getApplicationInfo", new XC_MethodHook() {
             @Override
@@ -525,7 +545,8 @@ public class Hook implements IXposedHookLoadPackage {
                     Object r = param.getResult();
                     if (!(r instanceof ApplicationInfo)) return;
                     ApplicationInfo ai = (ApplicationInfo) r;
-                    String n = nameFor(key(ai.packageName, userOf(ai)));
+                    int u = resolveUser(ai, userIdFromArgs(param.args));
+                    String n = nameFor(key(ai.packageName, u));
                     if (n == null || !isLauncherCaller(param.thisObject)) return;
                     ApplicationInfo copy = new ApplicationInfo(ai);
                     copy.nonLocalizedLabel = n;
@@ -536,15 +557,59 @@ public class Hook implements IXposedHookLoadPackage {
                 }
             }
         });
+        safeHookAll(pmBase, "getActivityInfo", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Object r = param.getResult();
+                    if (!(r instanceof android.content.pm.ActivityInfo)) return;
+                    android.content.pm.ActivityInfo ai = (android.content.pm.ActivityInfo) r;
+                    int u = resolveUser(ai.applicationInfo, userIdFromArgs(param.args));
+                    String n = nameFor(key(ai.packageName, u));
+                    if (n == null || !isLauncherCaller(param.thisObject)) return;
+                    param.setResult(copyRenamedActivityInfo(ai, n));
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "getActivityInfo rename failed: " + t);
+                }
+            }
+        });
+        safeHookAll(pmBase, "queryIntentActivities", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Object slice = param.getResult();
+                    if (slice == null || !isLauncherCaller(param.thisObject)) return;
+                    Object list = XposedHelpers.callMethod(slice, "getList");
+                    if (!(list instanceof java.util.List)) return;
+                    int reqUser = userIdFromArgs(param.args);
+                    for (Object item : (java.util.List<?>) list) {
+                        if (!(item instanceof android.content.pm.ResolveInfo)) continue;
+                        android.content.pm.ResolveInfo ri = (android.content.pm.ResolveInfo) item;
+                        if (ri.activityInfo == null) continue;
+                        int u = resolveUser(ri.activityInfo.applicationInfo, reqUser);
+                        String n = nameFor(key(ri.activityInfo.packageName, u));
+                        if (n == null) continue;
+                        ri.nonLocalizedLabel = n;
+                        ri.labelRes = 0;
+                        ri.activityInfo = copyRenamedActivityInfo(ri.activityInfo, n);
+                    }
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "queryIntentActivities rename failed: " + t);
+                }
+            }
+        });
         XposedBridge.log(TAG + "LauncherApps hooks installed in system_server");
     }
 
     private static android.os.FileObserver themeObserver;   // 必须留着引用，否则被回收后就不再监听
+    private static android.os.FileObserver themeDirObserver; // 盯着 /data/system，主题目录被删掉重建时重新挂监听
 
     /**
      * 换主题会重新生成 /data/system/theme/icons，把写进去的自定义图标冲掉。
      * 在 system_server 里盯着这个文件，变化稳定 5 秒后通知 Facet 的 ThemeReceiver 重新写入。
      * Facet 自己写入也会触发一次，由包里的标记判断出已是最新而跳过。
+     * 主题被系统恢复成默认（试用到期、校验失败等）时 icons 会被直接删掉，所以删除也要处理；
+     * 开机后也补查一次，防止关机期间被重置。
      */
     private static void watchThemeIcons() {
         try {
@@ -567,17 +632,37 @@ public class Hook implements IXposedHookLoadPackage {
                     XposedBridge.log(TAG + "theme notify failed: " + t);
                 }
             };
-            themeObserver = new android.os.FileObserver(new java.io.File(ThemeIcons.THEME_DIR),
-                    android.os.FileObserver.CLOSE_WRITE | android.os.FileObserver.MOVED_TO
-                            | android.os.FileObserver.CREATE) {
+            final Runnable[] arm = new Runnable[1];
+            arm[0] = () -> {
+                if (themeObserver != null) themeObserver.stopWatching();
+                themeObserver = new android.os.FileObserver(new java.io.File(ThemeIcons.THEME_DIR),
+                        android.os.FileObserver.CLOSE_WRITE | android.os.FileObserver.MOVED_TO
+                                | android.os.FileObserver.CREATE | android.os.FileObserver.DELETE
+                                | android.os.FileObserver.MOVED_FROM) {
+                    @Override
+                    public void onEvent(int event, String path) {
+                        if (!"icons".equals(path)) return;
+                        h.removeCallbacks(notify);
+                        h.postDelayed(notify, 5000);
+                    }
+                };
+                themeObserver.startWatching();
+            };
+            arm[0].run();
+            themeDirObserver = new android.os.FileObserver(new java.io.File("/data/system"),
+                    android.os.FileObserver.CREATE | android.os.FileObserver.MOVED_TO
+                            | android.os.FileObserver.DELETE | android.os.FileObserver.MOVED_FROM) {
                 @Override
                 public void onEvent(int event, String path) {
-                    if (!"icons".equals(path)) return;
+                    if (!"theme".equals(path)) return;
+                    // 目录被删后 inotify 句柄就失效了，重建时重新挂上
+                    h.post(arm[0]);
                     h.removeCallbacks(notify);
                     h.postDelayed(notify, 5000);
                 }
             };
-            themeObserver.startWatching();
+            themeDirObserver.startWatching();
+            h.postDelayed(notify, 120_000);   // 开机后补查一次（标记一致时 Facet 什么都不做）
             XposedBridge.log(TAG + "watching " + ThemeIcons.THEME_ICONS);
         } catch (Throwable t) {
             XposedBridge.log(TAG + "theme watch failed: " + t);
@@ -602,14 +687,32 @@ public class Hook implements IXposedHookLoadPackage {
         return is;
     }
 
-    /** 给 LauncherActivityInfoInternal 换上带自定义名称的 ActivityInfo 副本（不动系统里缓存的原对象）。 */
-    private static void renameLauncherInfo(Object info) {
-        if (info == null) return;
-        Object v = XposedHelpers.getObjectField(info, "mActivityInfo");
-        if (!(v instanceof android.content.pm.ActivityInfo)) return;
-        android.content.pm.ActivityInfo ai = (android.content.pm.ActivityInfo) v;
-        String n = nameFor(key(ai.packageName, userOf(ai.applicationInfo)));
-        if (n == null) return;
+    /** 从 LauncherApps / IPackageManager 方法参数中提取请求的 userId（UserHandle 或末尾 int userId）。 */
+    private static int userIdFromArgs(Object[] args) {
+        if (args == null) return 0;
+        for (int i = args.length - 1; i >= 0; i--) {
+            Object a = args[i];
+            if (a instanceof UserHandle) {
+                try {
+                    Object id = XposedHelpers.callMethod(a, "getIdentifier");
+                    if (id instanceof Integer) return (Integer) id;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (args.length > 0 && args[args.length - 1] instanceof Integer) {
+            int v = (Integer) args[args.length - 1];
+            if (v >= 0 && v < 10000) return v;
+        }
+        return 0;
+    }
+
+    private static int resolveUser(ApplicationInfo ai, int hintUser) {
+        int u = userOf(ai);
+        return (u <= 0 && hintUser > 0) ? hintUser : u;
+    }
+
+    private static android.content.pm.ActivityInfo copyRenamedActivityInfo(android.content.pm.ActivityInfo ai, String n) {
         android.content.pm.ActivityInfo copy = new android.content.pm.ActivityInfo(ai);
         copy.nonLocalizedLabel = n;
         copy.labelRes = 0;
@@ -618,7 +721,19 @@ public class Hook implements IXposedHookLoadPackage {
             copy.applicationInfo.nonLocalizedLabel = n;
             copy.applicationInfo.labelRes = 0;
         }
-        XposedHelpers.setObjectField(info, "mActivityInfo", copy);
+        return copy;
+    }
+
+    /** 给 LauncherActivityInfoInternal 换上带自定义名称的 ActivityInfo 副本（不动系统里缓存的原对象）。 */
+    private static void renameLauncherInfo(Object info, int hintUser) {
+        if (info == null) return;
+        Object v = XposedHelpers.getObjectField(info, "mActivityInfo");
+        if (!(v instanceof android.content.pm.ActivityInfo)) return;
+        android.content.pm.ActivityInfo ai = (android.content.pm.ActivityInfo) v;
+        int u = resolveUser(ai.applicationInfo, hintUser);
+        String n = nameFor(key(ai.packageName, u));
+        if (n == null) return;
+        XposedHelpers.setObjectField(info, "mActivityInfo", copyRenamedActivityInfo(ai, n));
     }
 
     // ---------------------------------------------------------------- 系统桌面 + 最近任务

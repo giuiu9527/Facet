@@ -43,6 +43,14 @@ final class ThemeIcons {
     static final String ACTION_CHANGED = "app.facet.kit.THEME_ICONS_CHANGED";
     private static final String ICON_DIR = "res/drawable-xxhdpi/";
     private static final String STAMP = "facet/stamp";
+    /** /data/system/theme/icons 不存在（默认主题 / 主题被系统重置）时，用系统自带的默认图标包当底。 */
+    private static final String[] FALLBACK_ICONS = {
+            "/system/media/theme/default/icons",
+            "/system/media/theme/default/icons.zip",
+            "/product/media/theme/default/icons",
+            "/product/media/theme/default/icons.zip",
+    };
+    private static final String DEFAULT_LABEL = "u:object_r:theme_data_file:s0";
 
     private ThemeIcons() {}
 
@@ -54,14 +62,25 @@ final class ThemeIcons {
             Map<String, Bitmap> custom = customIcons(ctx);
             if (custom.isEmpty()) return "还没有给任何应用设置图标";
             String stamp = stampOf(ctx);
-            su("cp " + THEME_ICONS + " " + src.getAbsolutePath() + " && chmod 644 " + src.getAbsolutePath());
-            if (!force && stamp.equals(readStamp(src))) return "桌面图标已是最新";
-            int written = rewrite(src, out, custom, stamp);
-            String ctxLabel = su("ls -Z " + THEME_ICONS + " | awk '{print $1}'").trim();
-            su("cp " + out.getAbsolutePath() + " " + THEME_ICONS
+            String base = baseIcons();
+            //noinspection ResultOfMethodCallIgnored
+            src.delete();
+            if (base != null) {
+                su("cp " + base + " " + src.getAbsolutePath() + " && chmod 644 " + src.getAbsolutePath());
+            }
+            if (!force && base != null && base.equals(THEME_ICONS) && stamp.equals(readStamp(src))) {
+                return "桌面图标已是最新";
+            }
+            if (!force && !allowAutoRewrite(ctx)) return "短时间内被系统反复还原，暂停自动重写";
+            int written = rewrite(src.exists() ? src : null, out, custom, stamp);
+            String ctxLabel = base != null && base.equals(THEME_ICONS)
+                    ? su("ls -Z " + THEME_ICONS + " | awk '{print $1}'").trim()
+                    : su("ls -Zd " + THEME_DIR + " 2>/dev/null | awk '{print $1}' || true").trim();
+            if (!ctxLabel.startsWith("u:")) ctxLabel = DEFAULT_LABEL;
+            su("mkdir -p " + THEME_DIR + " && cp " + out.getAbsolutePath() + " " + THEME_ICONS
                     + " && chown system_theme:system_theme " + THEME_ICONS
                     + " && chmod 755 " + THEME_ICONS
-                    + (ctxLabel.startsWith("u:") ? " && chcon " + ctxLabel + " " + THEME_ICONS : "")
+                    + " && (chcon " + ctxLabel + " " + THEME_ICONS + " || true)"
                     + " && (killall " + homePackage(ctx) + " || true)");
             return "已写入 " + written + " 个图标并重启桌面";
         } catch (IOException e) {
@@ -74,6 +93,30 @@ final class ThemeIcons {
             //noinspection ResultOfMethodCallIgnored
             out.delete();
         }
+    }
+
+    /** 防止和系统「写入 → 被还原 → 再写入」死循环（每次都会重启桌面）：10 分钟内最多自动重写 3 次。 */
+    private static boolean allowAutoRewrite(Context ctx) {
+        SharedPreferences sp = ctx.getSharedPreferences("theme_state", Context.MODE_PRIVATE);
+        long now = System.currentTimeMillis();
+        long start = sp.getLong("window_start", 0);
+        int count = sp.getInt("window_count", 0);
+        if (now - start > 10 * 60_000L || now < start) {
+            start = now;
+            count = 0;
+        }
+        if (count >= 3) return false;
+        sp.edit().putLong("window_start", start).putInt("window_count", count + 1).apply();
+        return true;
+    }
+
+    /** 当前主题图标包；不存在就找系统默认图标包；都没有返回 null（从零生成）。 */
+    private static String baseIcons() throws Exception {
+        StringBuilder cmd = new StringBuilder("for f in ").append(THEME_ICONS);
+        for (String f : FALLBACK_ICONS) cmd.append(' ').append(f);
+        cmd.append("; do if [ -s \"$f\" ]; then echo \"$f\"; break; fi; done; true");
+        String r = su(cmd.toString()).trim();
+        return r.isEmpty() ? null : r;
     }
 
     static SharedPreferences prefs(Context ctx) {
@@ -117,14 +160,15 @@ final class ThemeIcons {
         }
     }
 
-    /** 复制主题 zip，替换（或新增）自定义图标那几项，其余条目原样保留（含 STORED/DEFLATED 方式）。 */
+    /** 复制主题 zip（src 为 null 时从零生成），替换（或新增）自定义图标那几项，其余条目原样保留（含 STORED/DEFLATED 方式）。 */
     private static int rewrite(File src, File out, Map<String, Bitmap> custom, String stamp) throws Exception {
         int written = 0;
         Set<String> done = new HashSet<>();
         int size = 256;
-        try (ZipFile zf = new ZipFile(src);
+        try (ZipFile zf = src == null ? null : new ZipFile(src);
              ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(out))) {
-            Enumeration<? extends ZipEntry> en = zf.entries();
+            Enumeration<? extends ZipEntry> en = zf == null
+                    ? java.util.Collections.<ZipEntry>emptyEnumeration() : zf.entries();
             while (en.hasMoreElements()) {
                 ZipEntry e = en.nextElement();
                 String name = e.getName();

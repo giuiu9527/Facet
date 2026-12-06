@@ -12,6 +12,13 @@ import android.content.pm.LauncherApps;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.UserHandle;
 import android.provider.Settings;
@@ -74,6 +81,7 @@ public class MainActivity extends Activity {
 
     static final class AppItem {
         String pkg;      // 真正的包名
+        String cls;      // 启动 Activity 类名
         String key;      // 配置的键：包名，分身是 包名@用户ID
         int userId;
         String label;
@@ -288,6 +296,7 @@ public class MainActivity extends Activity {
                     if (Const.SELF.equals(pkg) || !seen.add(key)) continue;
                     AppItem it = new AppItem();
                     it.pkg = pkg;
+                    it.cls = info.getComponentName().getClassName();
                     it.userId = uid;
                     it.key = key;
                     it.label = String.valueOf(pm.getUserBadgedLabel(info.getLabel(), u));
@@ -465,6 +474,11 @@ public class MainActivity extends Activity {
         shape.setChecked(sp.getBoolean(Const.SHAPE + item.key, true));
         box.addView(shape);
 
+        if (item.cls != null && !item.cls.isEmpty()) {
+            box.addView(button("发送到桌面（独立伪装快捷方式，适合分身）",
+                    v -> pinShortcut(item, name.getText().toString().trim(), shape.isChecked())));
+        }
+
         // 只折叠指定的通知渠道（比如常驻的「后台连接」），别的渠道（新消息等）照常提醒
         editFolds = new java.util.LinkedHashSet<>();
         for (String c : foldOf(item.key).split(",")) {
@@ -565,6 +579,75 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    // ---------------------------------------------------------------- 桌面伪装快捷方式
+
+    private void pinShortcut(AppItem item, String customName, boolean applyShape) {
+        ShortcutManager sm = getSystemService(ShortcutManager.class);
+        if (sm == null || !sm.isRequestPinShortcutSupported()) {
+            toast("当前桌面不支持创建快捷方式");
+            return;
+        }
+        String label = (customName != null && !customName.isEmpty()) ? customName : item.label;
+        Bitmap bmp = null;
+        if (editIcon != null) {
+            bmp = decode(editIcon);
+        } else if (!editIconCleared) {
+            bmp = decode(sp.getString(Const.ICON + item.key, null));
+        }
+        if (bmp == null && item.icon != null) {
+            bmp = drawableToBitmap(item.icon, ICON_PX);
+        }
+        Icon icon;
+        if (bmp != null) {
+            if (applyShape) {
+                // 适配 AdaptiveIcon 108dp 里的 72dp 可视区，让桌面自动套用主题圆角/遮罩
+                int full = Math.round(ICON_PX * 1.5f);
+                int pad = (full - ICON_PX) / 2;
+                Bitmap padded = Bitmap.createBitmap(full, full, Bitmap.Config.ARGB_8888);
+                Canvas c = new Canvas(padded);
+                c.drawColor(Color.WHITE);
+                c.drawBitmap(bmp, null, new Rect(pad, pad, pad + ICON_PX, pad + ICON_PX),
+                        new Paint(Paint.FILTER_BITMAP_FLAG));
+                icon = Icon.createWithAdaptiveBitmap(padded);
+            } else {
+                icon = Icon.createWithBitmap(bmp);
+            }
+        } else {
+            icon = Icon.createWithResource(this, R.mipmap.ic_launcher);
+        }
+
+        Intent launchIntent = new Intent(this, LaunchActivity.class)
+                .setAction("app.facet.kit.LAUNCH")
+                .putExtra(LaunchActivity.EXTRA_PKG, item.pkg)
+                .putExtra(LaunchActivity.EXTRA_CLS, item.cls)
+                .putExtra(LaunchActivity.EXTRA_UID, item.userId);
+
+        String id = "facet_" + item.key + "_" + (System.currentTimeMillis() / 1000);
+        ShortcutInfo info = new ShortcutInfo.Builder(this, id)
+                .setShortLabel(label)
+                .setLongLabel(label)
+                .setIcon(icon)
+                .setIntent(launchIntent)
+                .build();
+
+        try {
+            boolean ok = sm.requestPinShortcut(info, null);
+            toast(ok
+                    ? "已向桌面请求添加「" + label + "」快捷方式（若未出现，请在应用权限里开启「桌面快捷方式」）"
+                    : "桌面拒绝创建快捷方式，请检查「桌面快捷方式」权限");
+        } catch (Exception e) {
+            toast("创建快捷方式失败：" + e.getMessage());
+        }
+    }
+
+    private static Bitmap drawableToBitmap(Drawable d, int size) {
+        Bitmap b = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(b);
+        d.setBounds(0, 0, size, size);
+        d.draw(c);
+        return b;
     }
 
     // ---------------------------------------------------------------- 重启
